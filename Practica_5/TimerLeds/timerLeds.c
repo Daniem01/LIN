@@ -55,9 +55,9 @@ static inline int set_pi_leds(unsigned int mask) {
 
 // Bottom Half (del_timer_sync() es bloqueante y no puede usarse en contexto de Interrupción)
 void smp_safe_timer_del(struct work_struct *work){
+    unsigned long flags;  
+  
     del_timer_sync(&timerLeds);
-
-    unsigned long flags;
 
     spin_lock_irqsave(&sp,flags);
     stopping = false;
@@ -67,6 +67,8 @@ void smp_safe_timer_del(struct work_struct *work){
 // Top Half
 static irqreturn_t gpio_irq_handler(int irq, void *dev_id)
 {
+ unsigned long flags;
+
 #ifdef MANUAL_DEBOUNCE
   static unsigned long last_interrupt = 0;
   unsigned long diff = jiffies - last_interrupt;
@@ -78,7 +80,6 @@ static irqreturn_t gpio_irq_handler(int irq, void *dev_id)
 
   //Procesamiento de la interrupción:
 
-  unsigned long flags;
   spin_lock_irqsave(&sp,flags);
 
   if(stopping){
