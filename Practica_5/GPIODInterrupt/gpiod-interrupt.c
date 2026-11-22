@@ -109,6 +109,8 @@ static int __init gpioint_init(void)
   gpio_button_irqn = gpiod_to_irq(desc_button);
   pr_info("IRQ Number = %d\n", gpio_button_irqn);
 
+  set_pi_leds(ALL_LEDS_ON);
+
   if (request_irq(gpio_button_irqn,             //IRQ number
                   gpio_irq_handler,   //IRQ handler
                   IRQF_TRIGGER_RISING,        //Handler will be called in raising edge
@@ -118,7 +120,6 @@ static int __init gpioint_init(void)
     goto err_handle;
   }
 
-  set_pi_leds(ALL_LEDS_ON);
   return 0;
 err_handle:
   for (j = 0; j < i; j++)
