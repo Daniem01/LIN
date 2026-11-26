@@ -8,6 +8,8 @@ MODULE_LICENSE("GPL");
 MODULE_DESCRIPTION("buzzer para práctica 5 Parte B");
 MODULE_AUTHOR("Daniel Martin del Castillo y Daniel Manjon Caballero");
 
+#define DEVICE_NAME "Buzzer"
+
 #define MANUAL_DEBOUNCE
 
 // timer
@@ -18,7 +20,7 @@ MODULE_PARM_DESC(timer_period_ms, "Period time in miliseconds");
 struct timer_list timerLeds;
 
 // Running representa si el temporizador está activo
-bool running = true;
+bool running = false;
 
 // Stopping representa que se ha pedido parar el temporizador,
 // pero la tarea diferida no ha acabado todavía, así que las pulsaciones
@@ -32,6 +34,8 @@ struct music_step {
 	unsigned int freq: 24; /* Frequency in centihertz */
 	unsigned int len: 8;	 /* Duration of the note */
 };
+
+struct music_step melody*;
 
 /* Transform frequency in centiHZ into period in nanoseconds */
 static inline unsigned int freq_to_period_ns(unsigned int frequency)
@@ -84,7 +88,6 @@ static inline int calculate_delay_ms(unsigned int note_len, unsigned int qnote_r
 	return total;
 }
 
-
 static struct music_step* next_note=NULL; /* Puntero a la siguiente nota de la melodía 
 											actual  (solo alterado por tarea diferida) */
 
@@ -113,14 +116,6 @@ struct work_struct work_postponed;
 #define GPIO_BUTTON 22
 struct gpio_desc* desc_button = NULL;
 static int gpio_button_irqn = -1;
-
-/* Frequency of selected notes in centihertz */
-#define C4 26163
-#define D4 29366
-#define E4 32963
-#define F4 34923
-#define G4 39200
-#define C5 52325
 
 #define PWM_DEVICE_NAME "pwmchip0"
 
@@ -208,12 +203,45 @@ static void fire_timer(struct timer_list *timer)
     spin_unlock_irqrestore(&sp,flags);
 }
 
+static ssize_t buzzer_write(struct file *filp, const char __user *buf, size_t len, loff_t *off){
+
+  // escribir una única vez
+  if((*off) > 0){ 
+    return 0;
+  }
+
+  char kbuf[PAGE_SIZE];
+
+  if(copy_to_user(&kbuf,buf,len))return -EFAULT;
+
+  kbuf[len] = '\0';
+
+  
+
+  return 0;
+}
+
+static struct file_operations fops = {
+    .write = buzzer_write,
+};
+
+static struct miscdevice misc_buzzer = {
+    .minor = MISC_DYNAMIC_MINOR,    
+    .name = DEVICE_NAME, 
+    .mode = 0666,   
+    .fops = &fops,    
+};
+
 static int __init buzzer_init(void)
 {
   int i, j;
   int err = 0;
-  char gpio_str[10];
   unsigned char gpio_out_ok = 0;
+
+  if(err = misc_register(&misc_prodCons)){
+    printk(KERN_INFO "Buzzer: Error at misc register\n");
+    return err;
+  }
 
     	/* Request utilization of PWM0 device */
 	pwm_device = pwm_request(0, PWM_DEVICE_NAME);
