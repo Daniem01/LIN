@@ -23,7 +23,7 @@ MODULE_LICENSE("GPL");
 MODULE_DESCRIPTION("buzzer para práctica 5 Parte B");
 MODULE_AUTHOR("Daniel Martin del Castillo y Daniel Manjon Caballero");
 
-#define DEVICE_NAME "Buzzer"
+#define DEVICE_NAME "buzzer"
 #define PWM_DEVICE_NAME "pwmchip0"
 #define GPIO_BUTTON 22
 
@@ -48,27 +48,16 @@ typedef enum {
     REQUEST_NONE			/* Indicador de petición ya gestionada (a establecer por tarea diferida) */
 } buzzer_request_t;
 
-// timer
-int timer_period_ms = 1000;
-module_param(timer_period_ms, int, S_IRUSR | S_IWUSR | S_IRGRP | S_IROTH);
-MODULE_PARM_DESC(timer_period_ms, "Period time in miliseconds");
+struct timer_list timerNota;
 
-struct timer_list timerLeds;
-
-// Running representa si el temporizador está activo
-bool running = false;
-
-// Stopping representa que se ha pedido parar el temporizador,
-// pero la tarea diferida no ha acabado todavía, así que las pulsaciones
-// al botón están deshabilitadas
-bool stopping = false;
-
-// cerrojo para protejer running y stopping en el irq handler
+// cerrojo para protejer globales
 DEFINE_SPINLOCK(sp);
 
-struct work_struct work_postponed;
+struct work_struct work_request;
 
-struct music_step melody*;
+struct music_step melody[];
+
+int beat = 120;
 
 static struct music_step* next_note=NULL; /* Puntero a la siguiente nota de la melodía 
 											actual  (solo alterado por tarea diferida) */
@@ -136,38 +125,62 @@ static inline int calculate_delay_ms(unsigned int note_len, unsigned int qnote_r
 	return total;
 }
 
-/* Function invoked when timer expires (fires) */
+// Función que toca notas en segundo plano
 static void fire_timer(struct timer_list *timer)
 {
-
-    unsigned long flags;
-
-    spin_lock_irqsave(&sp,flags);
-
-    if(!running){
-        spin_unlock_irqrestore(&sp,flags);
-        return;
-    }
-
-    /*
-        HACER COSAS DE MÚSICA
-    */
-
-    /* Re-activate the timer one second from now */
-    mod_timer(timer, jiffies + ((HZ*timer_period_ms)/1000));
-
-    spin_unlock_irqrestore(&sp,flags);
+    if(buzzer_state == BUZZER_PLAYING)schedule_work(&work_request);
+    return;
 }
 
-// Bottom Half (del_timer_sync() es bloqueante y no puede usarse en contexto de Interrupción)
-void smp_safe_timer_del(struct work_struct *work){
-    unsigned long flags;  
+// Bottom Half
+void handle_request(struct work_struct *work){
 
-    del_timer_sync(&timerLeds);
+  if(buzzer_request == REQUEST_START){
+    next_note = melody[0];
+    buzzer_state = BUZZER_PLAYING;
+  }
+  else if(buzzer_request == REQUEST_RESUME){
+    buzzer_state = BUZZER_PLAYING;
+  }
+  else if(buzzer_request == REQUEST_PAUSE){
+    buzzer_state = BUZZER_PAUSED;
+    del_timer_sync(timerNota);
+  }
+  else if(buzzer_request == REQUEST_CONFIG){
+    buzzer_state = BUZZER_STOPPED;
+    next_note = melody[0];
+  }
 
-    spin_lock_irqsave(&sp,flags);
-    stopping = false;
-    spin_unlock_irqrestore(&sp,flags);
+  buzzer_request = REQUEST_NONE;
+
+  if(buzzer_state == BUZZER_PLAYING){
+    pwm_init_state(pwm_device, &pwm_state);
+    pwm_state.period = freq_to_period_ns(next_note->freq);
+
+    pwm_disable(pwm_device);
+
+    if(is_end_marker(next_note)){
+      buzzer_state = BUZZER_STOPPED;
+      printk(KERN_INFO "Buzzer: End of song\n");
+      return;
+    }
+
+    if (pwm_state.period > 0) {
+      pwm_set_relative_duty_cycle(&pwm_state, 70, 100);
+      pwm_state.enabled = true;
+      pwm_apply_state(pwm_device, &pwm_state);
+    }
+    else {
+      pwm_disable(pwm_device);
+    }
+
+    timerNota.expires = jiffies + (HZ * calculate_delay_ms(next_note->len,beat));
+    add_timer(timerNota);
+
+    next_note++;
+  }
+
+  return;
 }
 
 // Top Half
@@ -184,35 +197,11 @@ static irqreturn_t gpio_irq_handler(int irq, void *dev_id)
   last_interrupt = jiffies;
 #endif
 
-  //Procesamiento de la interrupción:
+  if(buzzer_state == BUZZER_PLAYING)buzzer_request = REQUEST_PAUSE;
+  else if(buzzer_state == BUZZER_PAUSED)buzzer_request = REQUEST_RESUME;
+  else buzzer_request = REQUEST_START;
 
-  spin_lock_irqsave(&sp,flags);
-
-  if(stopping){
-    spin_unlock_irqrestore(&sp,flags);
-    return IRQ_HANDLED;
-  }
-
-  if(running){
-
-    running = false;
-    stopping = true;
-    schedule_work(&work_postponed);
-
-    printk(KERN_INFO "buzzer: song Stopped\n"); 
-
-  }
-  else{
-
-    running = true;
-    timerLeds.expires = jiffies + ((HZ*timer_period_ms)/1000); 
-    add_timer(&timerLeds);
-
-    printk(KERN_INFO "buzzer: song activated\n");
-
-  }
-
-  spin_unlock_irqrestore(&sp,flags);
+  schedule_work(&work_request);
 
   return IRQ_HANDLED;
 }
@@ -223,20 +212,94 @@ static ssize_t buzzer_write(struct file *filp, const char __user *buf, size_t le
   if((*off) > 0){ 
     return 0;
   }
-
+ 
   char kbuf[PAGE_SIZE];
+  int num;
 
-  if(copy_to_user(&kbuf,buf,len))return -EFAULT;
+  if(len >= sizeof(kbuf))return -EINVAL;
+
+  if(copy_from_user(kbuf,buf,len))return -EFAULT;
 
   kbuf[len] = '\0';
 
+  if(strncmp(kbuf,"music ",6) == 0){
 
+    if(buzzer_state == BUZZER_PLAYING)return -EPERM;
 
-  return 0;
+    // Parse:
+
+    char *ptr = kbuf + 6;
+    char *token;
+    struct music_step next_ms;
+    int pos_in_melody = 0;
+
+    while((token = strsep(&ptr,","))!=NULL){ // cadena tipo "freq0:len0,freq1:len1,freq2:len2, (...) ,freqK:lenK"
+
+      char *inside_ptr = token; // cadena tipo "freq:len"
+      char *aux;
+      unsigned int value;
+
+      aux = strsep(&inside_ptr,":");
+      if(aux == NULL || kstrtouint(aux,10,&value)){
+        return -EINVAL;
+      }
+      if(value > 0xFFFFFF)return -EINVAL;
+
+      next_ms.freq = value;
+
+      aux = strsep(&inside_ptr,":");
+      if(aux == NULL || kstrtouint(aux,10,&value)){
+        return -EINVAL;
+      }
+      if(value > 0xFF)return -EINVAL;
+
+      next_ms.len = value;
+
+      if(inside_ptr != NULL)return -EINVAL; // Campo con 3 o más parámetros
+
+      if(is_end_marker(&next_ms))return -EINVAL;
+
+      melody[pos_in_melody] = next_ms;
+      pos_in_melody+=1;
+    }
+
+    melody[pos_in_melody].freq = 0; // FINAL
+    melody[pos_in_melody].len = 0;
+
+    next_note = melody[0]; // poner la melodía siguiente al principio
+  }
+  else if(sscanf(kbuf,"beat %i\n",&num)==1){
+
+    if(num <= 0)return -EINVAL;
+
+    beat = num;
+  }
+  else return -EINVAL;
+
+  *off += len;
+  return len;
+}
+
+static ssize_t buzzer_read(struct file *filp, char __user *buf, size_t len, loff_t *off){
+  char kbuf[128];
+  int size;
+
+  if(*off > 0)return 0;
+
+  size = sprintf(kbuf,"beat=%i\n",beat);
+
+  if(copy_to_user(buf,kbuf,len)){
+    return -EFAULT;
+  }
+
+  *off += size;
+
+  return size;
 }
 
 static struct file_operations fops = {
     .write = buzzer_write,
+    .read = buzzer_read,
 };
 
 static struct miscdevice misc_buzzer = {
@@ -252,21 +315,19 @@ static int __init buzzer_init(void)
   int err = 0;
   unsigned char gpio_out_ok = 0;
 
-  if(err = misc_register(&misc_prodCons)){
+  if(err = misc_register(&misc_buzzer)){
     printk(KERN_INFO "Buzzer: Error at misc register\n");
     return err;
   }
 
-    	/* Request utilization of PWM0 device */
+  if(!(melody = vmalloc(PAGE_SIZE))){
+    return -ENOMEM;
+  }
+
+  /* Request utilization of PWM0 device */
 	pwm_device = pwm_request(0, PWM_DEVICE_NAME);
 
 	if (IS_ERR(pwm_device))return PTR_ERR(pwm_device);
-
-  // TO-DO QUITAR: 
-  if(timer_period_ms <= 0){
-    printk(KERN_INFO "timerLeds: param 'timer_period_ms' has invalid value (%i), returning to value 1000ms...\n",timer_period_ms);
-    timer_period_ms = 1000;
-  }
 
   /* Requesting Button's GPIO */
   if ((err = gpio_request(GPIO_BUTTON, "button"))) {
@@ -298,7 +359,9 @@ static int __init buzzer_init(void)
   gpio_button_irqn = gpiod_to_irq(desc_button);
   pr_info("IRQ Number = %d\n", gpio_button_irqn);
 
-  INIT_WORK(&work_postponed, smp_safe_timer_del);
+  timer_setup(&timerNota, fire_timer, 0);
+
+  INIT_WORK(&work_postponed, handle_request);
 
   if (request_irq(gpio_button_irqn,             //IRQ number
                   gpio_irq_handler,   //IRQ handler
@@ -312,6 +375,8 @@ static int __init buzzer_init(void)
   return 0;
 err_handle:
 
+  vfree(melody);
+
   pwm_free(pwm_device);
 
   if (gpio_out_ok)
@@ -320,18 +385,15 @@ err_handle:
   return err;
 }
 
+// TO DO: No está actualizado
 static void __exit buzzer_exit(void) {
     int i;
     unsigned long flags;
 
     free_irq(gpio_button_irqn, NULL);
 
-    spin_lock_irqsave(&sp, flags);
-    running = false;
-    spin_unlock_irqrestore(&sp, flags);
-
     flush_work(&work_postponed);
-    del_timer_sync(&timerLeds);
+
 
     gpio_free(GPIO_BUTTON);
 
