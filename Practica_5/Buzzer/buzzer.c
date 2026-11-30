@@ -6,12 +6,14 @@
 #include <linux/module.h>
 #include <asm-generic/errno.h>
 #include <linux/gpio.h>
+#include <linux/vmalloc.h>
 #include <linux/interrupt.h>
 #include <linux/jiffies.h>
 #include <linux/pwm.h>
 #include <linux/miscdevice.h>
 #include <linux/fs.h>
 #include <linux/uaccess.h>
+#include <linux/string.h>
 #include <linux/workqueue.h>
 #include <linux/timer.h>
 #include <linux/spinlock.h>
@@ -29,23 +31,31 @@ MODULE_AUTHOR("Daniel Martin del Castillo y Daniel Manjon Caballero");
 
 #define MANUAL_DEBOUNCE
 
-struct music_step {
-	unsigned int freq: 24; /* Frequency in centihertz */
-	unsigned int len: 8;	 /* Duration of the note */
+#define C4 26163
+#define E4 32963
+#define G4 39200
+#define C5 52325
+
+struct music_step
+{
+  unsigned int freq : 24; /* Frequency in centihertz */
+  unsigned int len : 8;   /* Duration of the note */
 };
 
-typedef enum {
-    BUZZER_STOPPED, /* Buzzer no reproduce nada (la melodía terminó o no ha comenzado) */
-    BUZZER_PAUSED,	/* Reproducción pausada por el usuario */
-    BUZZER_PLAYING	/* Buzzer reproduce actualmente la melodía */
+typedef enum
+{
+  BUZZER_STOPPED, /* Buzzer no reproduce nada (la melodía terminó o no ha comenzado) */
+  BUZZER_PAUSED,  /* Reproducción pausada por el usuario */
+  BUZZER_PLAYING  /* Buzzer reproduce actualmente la melodía */
 } buzzer_state_t;
 
-typedef enum {
-    REQUEST_START,		/* Usuario pulsó SW1 durante estado BUZZER_STOPPED */
-    REQUEST_RESUME,		/* Usuario pulsó SW1 durante estado BUZZER_PAUSED */
-    REQUEST_PAUSE,		/* Usuario pulsó SW1 durante estado BUZZER_PLAYING */
-    REQUEST_CONFIG,		/* Usuario está configurando actualmente una nueva melodía vía /dev/buzzer  */
-    REQUEST_NONE			/* Indicador de petición ya gestionada (a establecer por tarea diferida) */
+typedef enum
+{
+  REQUEST_START,  /* Usuario pulsó SW1 durante estado BUZZER_STOPPED */
+  REQUEST_RESUME, /* Usuario pulsó SW1 durante estado BUZZER_PAUSED */
+  REQUEST_PAUSE,  /* Usuario pulsó SW1 durante estado BUZZER_PLAYING */
+  REQUEST_CONFIG, /* Usuario está configurando actualmente una nueva melodía vía /dev/buzzer  */
+  REQUEST_NONE    /* Indicador de petición ya gestionada (a establecer por tarea diferida) */
 } buzzer_request_t;
 
 struct timer_list timerNota;
@@ -55,38 +65,42 @@ DEFINE_SPINLOCK(sp);
 
 struct work_struct work_request;
 
-struct music_step melody[];
+struct music_step *melody;
 
 int beat = 120;
 
-static struct music_step* next_note=NULL; /* Puntero a la siguiente nota de la melodía 
-											actual  (solo alterado por tarea diferida) */
+static struct music_step *next_note = NULL; /* Puntero a la siguiente nota de la melodía
+                        actual  (solo alterado por tarea diferida) */
 
-static buzzer_state_t buzzer_state=BUZZER_STOPPED; /* Estado actual de la reproducción */
+static buzzer_state_t buzzer_state = BUZZER_STOPPED; /* Estado actual de la reproducción */
 
-static buzzer_request_t buzzer_request=REQUEST_NONE;
+static buzzer_request_t buzzer_request = REQUEST_NONE;
 
-struct gpio_desc* desc_button = NULL;
+struct gpio_desc *desc_button = NULL;
 static int gpio_button_irqn = -1;
 
-struct pwm_device *my_pwm_device = NULL;
-struct pwm_state my_pwm_state;
+struct pwm_device *pwm_device = NULL;
+struct pwm_state pwm_state;
+
+static struct music_step default_melody[] = {
+    {C4, 4}, {E4, 4}, {G4, 4}, {C5, 4}, {0, 2}, {C5, 4}, {G4, 4}, {E4, 4}, {C4, 4}, {0, 0} // Terminator
+};
 
 // FIN DE LAS GLOBALES
 
 /* Transform frequency in centiHZ into period in nanoseconds */
 static inline unsigned int freq_to_period_ns(unsigned int frequency)
 {
-	if (frequency == 0)
-		return 0;
-	else
-		return DIV_ROUND_CLOSEST_ULL(100000000000UL, frequency);
+  if (frequency == 0)
+    return 0;
+  else
+    return DIV_ROUND_CLOSEST_ULL(100000000000UL, frequency);
 }
 
 /* Check if the current step is and end marker */
 static inline int is_end_marker(struct music_step *step)
 {
-	return (step->freq == 0 && step->len == 0);
+  return (step->freq == 0 && step->len == 0);
 }
 
 /**
@@ -95,87 +109,99 @@ static inline int is_end_marker(struct music_step *step)
  */
 static inline int calculate_delay_ms(unsigned int note_len, unsigned int qnote_ref)
 {
-	unsigned char duration = (note_len & 0x7f);
-	unsigned char triplet = (note_len & 0x80);
-	unsigned char i = 0;
-	unsigned char current_duration;
-	int total = 0;
+  unsigned char duration = (note_len & 0x7f);
+  unsigned char triplet = (note_len & 0x80);
+  unsigned char i = 0;
+  unsigned char current_duration;
+  int total = 0;
 
-	/* Calculate the total duration of the note
-	 * as the summation of the figures that make
-	 * up this note (bits 0-6)
-	 */
-	while (duration) {
-		current_duration = (duration) & (1 << i);
+  /* Calculate the total duration of the note
+   * as the summation of the figures that make
+   * up this note (bits 0-6)
+   */
+  while (duration)
+  {
+    current_duration = (duration) & (1 << i);
 
-		if (current_duration) {
-			/* Scale note accordingly */
-			if (triplet)
-				current_duration = (current_duration * 3) / 2;
-			/*
-			 * 24000/qnote_ref denote number of ms associated
-			 * with a whole note (redonda)
-			 */
-			total += (240000) / (qnote_ref * current_duration);
-			/* Clear bit */
-			duration &= ~(1 << i);
-		}
-		i++;
-	}
-	return total;
+    if (current_duration)
+    {
+      /* Scale note accordingly */
+      if (triplet)
+        current_duration = (current_duration * 3) / 2;
+      /*
+       * 24000/qnote_ref denote number of ms associated
+       * with a whole note (redonda)
+       */
+      total += (240000) / (qnote_ref * current_duration);
+      /* Clear bit */
+      duration &= ~(1 << i);
+    }
+    i++;
+  }
+  return total;
 }
 
 // Función que toca notas en segundo plano
 static void fire_timer(struct timer_list *timer)
 {
-    if(buzzer_state == BUZZER_PLAYING)schedule_work(&work_request);
-    return;
+  if (buzzer_state == BUZZER_PLAYING)
+    schedule_work(&work_request);
+  return;
 }
 
 // Bottom Half
-void handle_request(struct work_struct *work){
+void handle_request(struct work_struct *work)
+{
 
-  if(buzzer_request == REQUEST_START){
-    next_note = melody[0];
+  if (buzzer_request == REQUEST_START)
+  {
+    next_note = melody;
     buzzer_state = BUZZER_PLAYING;
   }
-  else if(buzzer_request == REQUEST_RESUME){
+  else if (buzzer_request == REQUEST_RESUME)
+  {
     buzzer_state = BUZZER_PLAYING;
   }
-  else if(buzzer_request == REQUEST_PAUSE){
+  else if (buzzer_request == REQUEST_PAUSE)
+  {
     buzzer_state = BUZZER_PAUSED;
-    del_timer_sync(timerNota);
+    del_timer_sync(&timerNota);
   }
-  else if(buzzer_request == REQUEST_CONFIG){
+  else if (buzzer_request == REQUEST_CONFIG)
+  {
     buzzer_state = BUZZER_STOPPED;
-    next_note = melody[0];
+    next_note = melody;
   }
 
   buzzer_request = REQUEST_NONE;
 
-  if(buzzer_state == BUZZER_PLAYING){
+  if (buzzer_state == BUZZER_PLAYING)
+  {
     pwm_init_state(pwm_device, &pwm_state);
     pwm_state.period = freq_to_period_ns(next_note->freq);
 
     pwm_disable(pwm_device);
 
-    if(is_end_marker(next_note)){
+    if (is_end_marker(next_note))
+    {
       buzzer_state = BUZZER_STOPPED;
       printk(KERN_INFO "Buzzer: End of song\n");
       return;
     }
 
-    if (pwm_state.period > 0) {
+    if (pwm_state.period > 0)
+    {
       pwm_set_relative_duty_cycle(&pwm_state, 70, 100);
       pwm_state.enabled = true;
       pwm_apply_state(pwm_device, &pwm_state);
     }
-    else {
+    else
+    {
       pwm_disable(pwm_device);
     }
 
-    timerNota.expires = jiffies + (HZ * calculate_delay_ms(next_note->len,beat));
-    add_timer(timerNota);
+    timerNota.expires = jiffies + (HZ * calculate_delay_ms(next_note->len, beat));
+    add_timer(&timerNota);
 
     next_note++;
   }
@@ -186,7 +212,7 @@ void handle_request(struct work_struct *work){
 // Top Half
 static irqreturn_t gpio_irq_handler(int irq, void *dev_id)
 {
- unsigned long flags;
+  unsigned long flags;
 
 #ifdef MANUAL_DEBOUNCE
   static unsigned long last_interrupt = 0;
@@ -197,34 +223,57 @@ static irqreturn_t gpio_irq_handler(int irq, void *dev_id)
   last_interrupt = jiffies;
 #endif
 
-  if(buzzer_state == BUZZER_PLAYING)buzzer_request = REQUEST_PAUSE;
-  else if(buzzer_state == BUZZER_PAUSED)buzzer_request = REQUEST_RESUME;
-  else buzzer_request = REQUEST_START;
+  if (buzzer_state == BUZZER_PLAYING)
+    buzzer_request = REQUEST_PAUSE;
+  else if (buzzer_state == BUZZER_PAUSED)
+    buzzer_request = REQUEST_RESUME;
+  else
+    buzzer_request = REQUEST_START;
 
   schedule_work(&work_request);
 
   return IRQ_HANDLED;
 }
 
-static ssize_t buzzer_write(struct file *filp, const char __user *buf, size_t len, loff_t *off){
-
+static ssize_t buzzer_write(struct file *filp, const char __user *buf, size_t len, loff_t *off)
+{
   // escribir una única vez
-  if((*off) > 0){ 
+  if ((*off) > 0)
+  {
     return 0;
   }
- 
-  char kbuf[PAGE_SIZE];
+
+  char *kbuf;
+  kbuf = vmalloc(PAGE_SIZE);
   int num;
 
-  if(len >= sizeof(kbuf))return -EINVAL;
+  if (kbuf == NULL)
+  {
+    return -ENOMEM;
+  }
 
-  if(copy_from_user(kbuf,buf,len))return -EFAULT;
+  if (len >= PAGE_SIZE)
+  {
+    vfree(kbuf);
+    return -EINVAL;
+  }
+
+  if (copy_from_user(kbuf, buf, len))
+  {
+    vfree(kbuf);
+    return -EFAULT;
+  }
 
   kbuf[len] = '\0';
 
-  if(strncmp(kbuf,"music ",6) == 0){
+  if (strncmp(kbuf, "music ", 6) == 0)
+  {
 
-    if(buzzer_state == BUZZER_PLAYING)return -EPERM;
+    if (buzzer_state == BUZZER_PLAYING)
+    {
+      vfree(kbuf);
+      return -EBUSY;
+    }
 
     // Parse:
 
@@ -233,62 +282,100 @@ static ssize_t buzzer_write(struct file *filp, const char __user *buf, size_t le
     struct music_step next_ms;
     int pos_in_melody = 0;
 
-    while((token = strsep(&ptr,","))!=NULL){ // cadena tipo "freq0:len0,freq1:len1,freq2:len2, (...) ,freqK:lenK"
+    while ((token = strsep(&ptr, ",")) != NULL)
+    { // cadena tipo "freq0:len0,freq1:len1,freq2:len2, (...) ,freqK:lenK"
 
       char *inside_ptr = token; // cadena tipo "freq:len"
       char *aux;
       unsigned int value;
 
-      aux = strsep(&inside_ptr,":");
-      if(aux == NULL || kstrtouint(aux,10,&value)){
+      aux = strsep(&inside_ptr, ":");
+      if (aux == NULL || kstrtouint(aux, 10, &value))
+      {
+        vfree(kbuf);
         return -EINVAL;
       }
-      if(value > 0xFFFFFF)return -EINVAL;
+      if (value > 0xFFFFFF)
+      {
+        vfree(kbuf);
+        return -EINVAL;
+      }
 
       next_ms.freq = value;
 
-      aux = strsep(&inside_ptr,":");
-      if(aux == NULL || kstrtouint(aux,10,&value)){
+      aux = strsep(&inside_ptr, ":");
+      if (aux == NULL || kstrtouint(aux, 10, &value))
+      {
+        vfree(kbuf);
         return -EINVAL;
       }
-      if(value > 0xFF)return -EINVAL;
+      if (value > 0xFF)
+      {
+        vfree(kbuf);
+        return -EINVAL;
+      }
 
       next_ms.len = value;
 
-      if(inside_ptr != NULL)return -EINVAL; // Campo con 3 o más parámetros
+      if (inside_ptr != NULL)
+      {
+        vfree(kbuf);
+        return -EINVAL; // Campo con 3 o más parámetros
+      }
 
-      if(is_end_marker(&next_ms))return -EINVAL;
+      if (is_end_marker(&next_ms))
+      {
+        vfree(kbuf);
+        return -EINVAL;
+      }
 
       melody[pos_in_melody] = next_ms;
-      pos_in_melody+=1;
+      pos_in_melody += 1;
     }
 
     melody[pos_in_melody].freq = 0; // FINAL
     melody[pos_in_melody].len = 0;
 
-    next_note = melody[0]; // poner la melodía siguiente al principio
+    next_note = melody; // poner la melodía siguiente al principio
   }
-  else if(sscanf(kbuf,"beat %i\n",&num)==1){
+  else if (sscanf(kbuf, "beat %i\n", &num) == 1)
+  {
 
-    if(num <= 0)return -EINVAL;
+    if (num <= 0)
+    {
+      vfree(kbuf);
+      return -EINVAL;
+    }
 
     beat = num;
   }
-  else return -EINVAL;
+  else
+  {
+    vfree(kbuf);
+    return -EINVAL;
+  }
 
   *off += len;
+  vfree(kbuf);
   return len;
 }
 
-static ssize_t buzzer_read(struct file *filp, char __user *buf, size_t len, loff_t *off){
+static ssize_t buzzer_read(struct file *filp, char __user *buf, size_t len, loff_t *off)
+{
   char kbuf[128];
   int size;
 
-  if(*off > 0)return 0;
+  if (*off > 0)
+    return 0;
 
-  size = sprintf(kbuf,"beat=%i\n",beat);
+  size = sprintf(kbuf, "beat=%i\n", beat);
 
-  if(copy_to_user(buf,kbuf,len)){
+  if (size > len)
+  {
+    return -EINVAL;
+  }
+  if (copy_to_user(buf, kbuf, size))
+  {
     return -EFAULT;
   }
 
@@ -303,10 +390,10 @@ static struct file_operations fops = {
 };
 
 static struct miscdevice misc_buzzer = {
-    .minor = MISC_DYNAMIC_MINOR,    
-    .name = DEVICE_NAME, 
-    .mode = 0666,   
-    .fops = &fops,    
+    .minor = MISC_DYNAMIC_MINOR,
+    .name = DEVICE_NAME,
+    .mode = 0666,
+    .fops = &fops,
 };
 
 static int __init buzzer_init(void)
@@ -315,28 +402,32 @@ static int __init buzzer_init(void)
   int err = 0;
   unsigned char gpio_out_ok = 0;
 
-  if(err = misc_register(&misc_buzzer)){
-    printk(KERN_INFO "Buzzer: Error at misc register\n");
-    return err;
-  }
-
-  if(!(melody = vmalloc(PAGE_SIZE))){
+  if (!(melody = vmalloc(PAGE_SIZE)))
+  {
     return -ENOMEM;
   }
 
-  /* Request utilization of PWM0 device */
-	pwm_device = pwm_request(0, PWM_DEVICE_NAME);
+  // Si esta vacio metemos melodia por defecto
+  memcpy(melody, default_melody, sizeof(default_melody));
 
-	if (IS_ERR(pwm_device))return PTR_ERR(pwm_device);
+  /* Request utilization of PWM0 device */
+
+  /* Request utilization of PWM0 device */
+  pwm_device = pwm_request(0, PWM_DEVICE_NAME);
+
+  if (IS_ERR(pwm_device))
+    return PTR_ERR(pwm_device);
 
   /* Requesting Button's GPIO */
-  if ((err = gpio_request(GPIO_BUTTON, "button"))) {
+  if ((err = gpio_request(GPIO_BUTTON, "button")))
+  {
     pr_err("ERROR: GPIO %d request\n", GPIO_BUTTON);
     goto err_handle;
   }
 
   /* Configure Button */
-  if (!(desc_button = gpio_to_desc(GPIO_BUTTON))) {
+  if (!(desc_button = gpio_to_desc(GPIO_BUTTON)))
+  {
     pr_err("GPIO %d is not valid\n", GPIO_BUTTON);
     err = -EINVAL;
     goto err_handle;
@@ -344,32 +435,40 @@ static int __init buzzer_init(void)
 
   gpio_out_ok = 1;
 
-  //configure the BUTTON GPIO as input
+  // configure the BUTTON GPIO as input
   gpiod_direction_input(desc_button);
 
 #ifndef MANUAL_DEBOUNCE
-  //Debounce the button with a delay of 200ms
-  if (gpiod_set_debounce(desc_button, 200) < 0) {
+  // Debounce the button with a delay of 200ms
+  if (gpiod_set_debounce(desc_button, 200) < 0)
+  {
     pr_err("ERROR: gpio_set_debounce - %d\n", GPIO_BUTTON);
     goto err_handle;
   }
 #endif
 
-  //Get the IRQ number for our GPIO
+  // Get the IRQ number for our GPIO
   gpio_button_irqn = gpiod_to_irq(desc_button);
   pr_info("IRQ Number = %d\n", gpio_button_irqn);
 
   timer_setup(&timerNota, fire_timer, 0);
 
-  INIT_WORK(&work_postponed, handle_request);
+  INIT_WORK(&work_request, handle_request);
 
-  if (request_irq(gpio_button_irqn,             //IRQ number
-                  gpio_irq_handler,   //IRQ handler
-                  IRQF_TRIGGER_RISING,        //Handler will be called in raising edge
-                  "button_music",               //used to identify the device name using this IRQ
-                  NULL)) {                    //device id for shared IRQ
+  if (request_irq(gpio_button_irqn,    // IRQ number
+                  gpio_irq_handler,    // IRQ handler
+                  IRQF_TRIGGER_RISING, // Handler will be called in raising edge
+                  "button_music",      // used to identify the device name using this IRQ
+                  NULL))
+  { // device id for shared IRQ
     pr_err("my_device: cannot register IRQ ");
     goto err_handle;
+  }
+
+  if (err = misc_register(&misc_buzzer))
+  {
+    printk(KERN_INFO "Buzzer: Error at misc register\n");
+    return err;
   }
 
   return 0;
@@ -386,18 +485,18 @@ err_handle:
 }
 
 // TO DO: No está actualizado
-static void __exit buzzer_exit(void) {
-    int i;
-    unsigned long flags;
+static void __exit buzzer_exit(void)
+{
+  int i;
+  unsigned long flags;
 
-    free_irq(gpio_button_irqn, NULL);
+  free_irq(gpio_button_irqn, NULL);
 
-    flush_work(&work_postponed);
+  flush_work(&work_request);
 
+  gpio_free(GPIO_BUTTON);
 
-    gpio_free(GPIO_BUTTON);
-
-    printk(KERN_INFO "buzzer: Exiting module. Goodbye\n");
+  printk(KERN_INFO "buzzer: Exiting module. Goodbye\n");
 }
 
 module_init(buzzer_init);
