@@ -42,6 +42,8 @@ struct music_step
   unsigned int len : 8;   /* Duration of the note */
 };
 
+#define MAX_STEPS (PAGE_SIZE / sizeof(struct music_step))
+#define MAX_BEAT 1000
 typedef enum
 {
   BUZZER_STOPPED, /* Buzzer no reproduce nada (la melodía terminó o no ha comenzado) */
@@ -252,6 +254,14 @@ static irqreturn_t gpio_irq_handler(int irq, void *dev_id)
 
   // Gestionamos con spin_locks para evitar modificaciones simultaneas
   spin_lock_irqsave(&sp, flags);
+
+  // Si se está cargando una melodía, ignoramos la pulsación
+  if (buzzer_request == REQUEST_CONFIG)
+  {
+    spin_unlock_irqrestore(&sp, flags);
+    return IRQ_HANDLED;
+  }
+
   if (buzzer_state == BUZZER_PLAYING)
     buzzer_request = REQUEST_PAUSE;
   else if (buzzer_state == BUZZER_PAUSED)
@@ -267,127 +277,111 @@ static irqreturn_t gpio_irq_handler(int irq, void *dev_id)
 
 static ssize_t buzzer_write(struct file *filp, const char __user *buf, size_t len, loff_t *off)
 {
-  // escribir una única vez
-  if ((*off) > 0)
-  {
-    return 0;
-  }
-
   char *kbuf;
-  kbuf = vmalloc(PAGE_SIZE);
+  struct music_step *new_melody;
+  unsigned long flags;
+  ssize_t ret = len;
   int num;
 
-  if (kbuf == NULL)
-  {
-    return -ENOMEM;
-  }
-
   if (len >= PAGE_SIZE)
-  {
-    vfree(kbuf);
     return -EINVAL;
-  }
 
+  kbuf = vmalloc(PAGE_SIZE);
+  if (kbuf == NULL)
+    return -ENOMEM;
+
+  // Hacemos copia de los datos introducidos por el usuario
   if (copy_from_user(kbuf, buf, len))
   {
-    vfree(kbuf);
-    return -EFAULT;
+    ret = -EFAULT;
+    goto out_kbuf;
   }
-
   kbuf[len] = '\0';
 
   if (strncmp(kbuf, "music ", 6) == 0)
   {
-
-    if (buzzer_state == BUZZER_PLAYING)
-    {
-      vfree(kbuf);
-      return -EBUSY;
-    }
-
-    // Parse:
-
     char *ptr = kbuf + 6;
     char *token;
-    struct music_step next_ms;
-    int pos_in_melody = 0;
+    int pos = 0;
 
-    while ((token = strsep(&ptr, ",")) != NULL)
-    { // cadena tipo "freq0:len0,freq1:len1,freq2:len2, (...) ,freqK:lenK"
-
-      char *inside_ptr = token; // cadena tipo "freq:len"
-      char *aux;
-      unsigned int value;
-
-      aux = strsep(&inside_ptr, ":");
-      if (aux == NULL || kstrtouint(aux, 10, &value))
-      {
-        vfree(kbuf);
-        return -EINVAL;
-      }
-      if (value > 0xFFFFFF)
-      {
-        vfree(kbuf);
-        return -EINVAL;
-      }
-
-      next_ms.freq = value;
-
-      aux = strsep(&inside_ptr, ":");
-      if (aux == NULL || kstrtouint(aux, 10, &value))
-      {
-        vfree(kbuf);
-        return -EINVAL;
-      }
-      if (value > 0xFF)
-      {
-        vfree(kbuf);
-        return -EINVAL;
-      }
-
-      next_ms.len = value;
-
-      if (inside_ptr != NULL)
-      {
-        vfree(kbuf);
-        return -EINVAL; // Campo con 3 o más parámetros
-      }
-
-      if (is_end_marker(&next_ms))
-      {
-        vfree(kbuf);
-        return -EINVAL;
-      }
-
-      melody[pos_in_melody] = next_ms;
-      pos_in_melody += 1;
-    }
-
-    melody[pos_in_melody].freq = 0; // FINAL
-    melody[pos_in_melody].len = 0;
-
-    next_note = melody; // poner la melodía siguiente al principio
-  }
-  else if (sscanf(kbuf, "beat %i\n", &num) == 1)
-  {
-
-    if (num <= 0)
+    new_melody = vmalloc(PAGE_SIZE);
+    if (new_melody == NULL)
     {
-      vfree(kbuf);
-      return -EINVAL;
+      ret = -ENOMEM;
+      goto out_kbuf;
     }
 
-    beat = num;
+    // Separamos por notas(frecuencia y duracion)
+    while ((token = strsep(&ptr, ",")) != NULL)
+    {
+      char *freq_str = strsep(&token, ":");
+      char *len_str = strsep(&token, ":");
+      unsigned int freq, duration;
+
+      if (len_str == NULL || token != NULL ||
+          kstrtouint(freq_str, 0, &freq) ||
+          kstrtouint(len_str, 0, &duration))
+      {
+        ret = -EINVAL;
+        goto out_melody;
+      }
+
+      // Miramos que los valores de frecuencia sean validos y que no sean el fin
+      if (freq > 0xFFFFFF || duration > 0xFF ||
+          (freq == 0 && duration == 0) ||
+          pos >= MAX_STEPS - 1)
+      {
+        ret = -EINVAL;
+        goto out_melody;
+      }
+
+      new_melody[pos].freq = freq;
+      new_melody[pos].len = duration;
+      pos++;
+    }
+
+    new_melody[pos].freq = 0;
+    new_melody[pos].len = 0;
+
+    // Si esta libre reservamos el turno para cambiar la melodia(no hay ningun spin_lock anterior bloqueando)
+    spin_lock_irqsave(&sp, flags);
+    if (buzzer_state == BUZZER_PLAYING || buzzer_request != REQUEST_NONE)
+    {
+      spin_unlock_irqrestore(&sp, flags);
+      ret = -EBUSY;
+      goto out_melody;
+    }
+    buzzer_request = REQUEST_CONFIG;
+    spin_unlock_irqrestore(&sp, flags);
+
+    // copiamos la melodia nueva y ponemos en cola
+    memcpy(melody, new_melody, (pos + 1) * sizeof(struct music_step));
+    schedule_work(&work_request);
+
+  out_melody:
+    vfree(new_melody);
+  }
+  else if (sscanf(kbuf, "beat %d", &num) == 1)
+  {
+    if (num <= 0 || num > MAX_BEAT)
+    {
+      ret = -EINVAL;
+    }
+    else
+    {
+      spin_lock_irqsave(&sp, flags);
+      beat = num;
+      spin_unlock_irqrestore(&sp, flags);
+    }
   }
   else
   {
-    vfree(kbuf);
-    return -EINVAL;
+    ret = -EINVAL;
   }
 
-  *off += len;
+out_kbuf:
   vfree(kbuf);
-  return len;
+  return ret;
 }
 
 static ssize_t buzzer_read(struct file *filp, char __user *buf, size_t len, loff_t *off)
