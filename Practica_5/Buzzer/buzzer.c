@@ -147,7 +147,15 @@ static inline int calculate_delay_ms(unsigned int note_len, unsigned int qnote_r
 // Función que toca notas en segundo plano
 static void fire_timer(struct timer_list *timer)
 {
-  if (buzzer_state == BUZZER_PLAYING && unloading == 0)
+  unsigned long flags;
+  buzzer_state_t estado;
+
+  // Copiamos el estado a una variable local
+  spin_lock_irqsave(&sp, flags);
+  estado = buzzer_state;
+  spin_unlock_irqrestore(&sp, flags);
+
+  if (estado == BUZZER_PLAYING && unloading == 0)
     schedule_work(&work_request);
   return;
 }
@@ -155,22 +163,26 @@ static void fire_timer(struct timer_list *timer)
 // Bottom Half
 void handle_request(struct work_struct *work)
 {
+  unsigned long flags;
+  buzzer_request_t request;
+  buzzer_state_t state;
 
-  if (buzzer_request == REQUEST_START)
+  spin_lock_irqsave(&sp, flags);
+  request = buzzer_request;
+  if (request == REQUEST_START)
   {
     next_note = melody;
     buzzer_state = BUZZER_PLAYING;
   }
-  else if (buzzer_request == REQUEST_RESUME)
+  else if (request == REQUEST_RESUME)
   {
     buzzer_state = BUZZER_PLAYING;
   }
-  else if (buzzer_request == REQUEST_PAUSE)
+  else if (request == REQUEST_PAUSE)
   {
     buzzer_state = BUZZER_PAUSED;
-    del_timer_sync(&timerNota);
   }
-  else if (buzzer_request == REQUEST_CONFIG)
+  else if (request == REQUEST_CONFIG)
   {
     buzzer_state = BUZZER_STOPPED;
     next_note = melody;
@@ -178,7 +190,16 @@ void handle_request(struct work_struct *work)
 
   buzzer_request = REQUEST_NONE;
 
-  if (buzzer_state == BUZZER_PLAYING)
+  state = buzzer_state;
+  spin_unlock_irqrestore(&sp, flags);
+
+  if (request == REQUEST_PAUSE)
+  {
+    del_timer_sync(&timerNota);
+    pwm_disable(pwm_device);
+  }
+
+  if (state == BUZZER_PLAYING)
   {
     pwm_init_state(pwm_device, &pwm_state);
     pwm_state.period = freq_to_period_ns(next_note->freq);
@@ -187,7 +208,9 @@ void handle_request(struct work_struct *work)
 
     if (is_end_marker(next_note))
     {
+      spin_lock_irqsave(&sp, flags);
       buzzer_state = BUZZER_STOPPED;
+      spin_unlock_irqrestore(&sp, flags);
       printk(KERN_INFO "Buzzer: End of song\n");
       return;
     }
@@ -203,7 +226,8 @@ void handle_request(struct work_struct *work)
       pwm_disable(pwm_device);
     }
 
-    timerNota.expires = jiffies + (HZ * calculate_delay_ms(next_note->len, beat));
+    // Transformamos antes de sumar a jiffies
+    timerNota.expires = jiffies + (msecs_to_jiffies(calculate_delay_ms(next_note->len, beat)));
     add_timer(&timerNota);
 
     next_note++;
@@ -226,12 +250,15 @@ static irqreturn_t gpio_irq_handler(int irq, void *dev_id)
   last_interrupt = jiffies;
 #endif
 
+  // Gestionamos con spin_locks para evitar modificaciones simultaneas
+  spin_lock_irqsave(&sp, flags);
   if (buzzer_state == BUZZER_PLAYING)
     buzzer_request = REQUEST_PAUSE;
   else if (buzzer_state == BUZZER_PAUSED)
     buzzer_request = REQUEST_RESUME;
   else
     buzzer_request = REQUEST_START;
+  spin_unlock_irqrestore(&sp, flags);
 
   schedule_work(&work_request);
 
@@ -482,6 +509,12 @@ static int __init buzzer_init(void)
   // Errores para liberar la memoria correspondiente
 err_irq:
   free_irq(gpio_button_irqn, NULL);
+  unloading = 1;
+  del_timer_sync(&timerNota);
+  cancel_work_sync(&work_request);
+  del_timer_sync(&timerNota);
+  // Apagamos el PWM
+  pwm_disable(pwm_device);
 err_gpio:
   gpio_free(GPIO_BUTTON);
 err_pwm:
@@ -491,20 +524,20 @@ err_melody:
   return err;
 }
 
-// ACtualizado
+// Actualizado
 static void __exit buzzer_exit(void)
 {
   // Quitamos /dev/buzzer y la interrupcion del boton
   misc_deregister(&misc_buzzer);
   free_irq(gpio_button_irqn, NULL);
 
-  // Se ponen dos alarmas por si antes de hacer cancel se ha puesto otro timer
+  // Paramos el timer dos veces por si la tarea programa otro timer mientras lo paramos
   unloading = 1;
   del_timer_sync(&timerNota);
   cancel_work_sync(&work_request);
   del_timer_sync(&timerNota);
 
-  // APagamos el PWM
+  // Apagamos el PWM
   pwm_disable(pwm_device);
 
   // Liberamos todo
