@@ -168,8 +168,11 @@ void handle_request(struct work_struct *work)
   unsigned long flags;
   buzzer_request_t request;
   buzzer_state_t state;
+  int local_beat;
 
   spin_lock_irqsave(&sp, flags);
+  local_beat = beat;
+
   request = buzzer_request;
   if (request == REQUEST_START)
   {
@@ -229,8 +232,9 @@ void handle_request(struct work_struct *work)
     }
 
     // Transformamos antes de sumar a jiffies
-    timerNota.expires = jiffies + (msecs_to_jiffies(calculate_delay_ms(next_note->len, beat)));
-    add_timer(&timerNota);
+    mod_timer(&timerNota,
+    jiffies + msecs_to_jiffies(
+        calculate_delay_ms(next_note->len, local_beat)));
 
     next_note++;
   }
@@ -256,7 +260,7 @@ static irqreturn_t gpio_irq_handler(int irq, void *dev_id)
   spin_lock_irqsave(&sp, flags);
 
   // Si se está cargando una melodía, ignoramos la pulsación
-  if (buzzer_request == REQUEST_CONFIG)
+  if (buzzer_request != REQUEST_NONE)
   {
     spin_unlock_irqrestore(&sp, flags);
     return IRQ_HANDLED;
@@ -328,8 +332,8 @@ static ssize_t buzzer_write(struct file *filp, const char __user *buf, size_t le
 
       // Miramos que los valores de frecuencia sean validos y que no sean el fin
       if (freq > 0xFFFFFF || duration > 0xFF ||
-          (freq == 0 && duration == 0) ||
-          pos >= MAX_STEPS - 1)
+        (duration & 0x7F) == 0 ||
+        pos >= MAX_STEPS - 1)
       {
         ret = -EINVAL;
         goto out_melody;
@@ -352,11 +356,12 @@ static ssize_t buzzer_write(struct file *filp, const char __user *buf, size_t le
       goto out_melody;
     }
     buzzer_request = REQUEST_CONFIG;
-    spin_unlock_irqrestore(&sp, flags);
 
     // copiamos la melodia nueva y ponemos en cola
     memcpy(melody, new_melody, (pos + 1) * sizeof(struct music_step));
     schedule_work(&work_request);
+
+    spin_unlock_irqrestore(&sp, flags);
 
   out_melody:
     vfree(new_melody);
@@ -386,13 +391,20 @@ out_kbuf:
 
 static ssize_t buzzer_read(struct file *filp, char __user *buf, size_t len, loff_t *off)
 {
+  unsigned long flags;
   char kbuf[128];
   int size;
+  int local_beat;
+  
+
+  spin_lock_irqsave(&sp, flags);
+  local_beat = beat;
+  spin_unlock_irqrestore(&sp, flags);
 
   if (*off > 0)
     return 0;
 
-  size = sprintf(kbuf, "beat=%i\n", beat);
+  size = sprintf(kbuf, "beat=%i\n", local_beat);
 
   if (size > len)
   {
@@ -423,6 +435,7 @@ static struct miscdevice misc_buzzer = {
 
 static int __init buzzer_init(void)
 {
+  unsigned long flags;
   int err = 0;
 
   if (!(melody = vmalloc(PAGE_SIZE)))
@@ -503,7 +516,11 @@ static int __init buzzer_init(void)
   // Errores para liberar la memoria correspondiente
 err_irq:
   free_irq(gpio_button_irqn, NULL);
+
+  spin_lock_irqsave(&sp, flags);
   unloading = 1;
+  spin_unlock_irqrestore(&sp, flags);
+
   del_timer_sync(&timerNota);
   cancel_work_sync(&work_request);
   del_timer_sync(&timerNota);
@@ -521,12 +538,16 @@ err_melody:
 // Actualizado
 static void __exit buzzer_exit(void)
 {
+  unsigned long flags;
   // Quitamos /dev/buzzer y la interrupcion del boton
   misc_deregister(&misc_buzzer);
   free_irq(gpio_button_irqn, NULL);
 
   // Paramos el timer dos veces por si la tarea programa otro timer mientras lo paramos
-  unloading = 1;
+  spin_lock_irqsave(&sp, flags);
+  unloading = 1;  
+  spin_unlock_irqrestore(&sp, flags);
+
   del_timer_sync(&timerNota);
   cancel_work_sync(&work_request);
   del_timer_sync(&timerNota);
