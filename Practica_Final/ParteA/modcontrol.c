@@ -10,7 +10,9 @@
 #include <linux/proc_fs.h>
 #include <linux/fs.h>
 #include <linux/uaccess.h>
-#include <linux/miscdevice.h>
+#include <linux/cdev.h>
+#include <linux/device.h>
+#include <linux/mutex.h>
 #include <linux/slab.h>
 #include <linux/string.h>
 #include <linux/major.h>
@@ -53,7 +55,14 @@ unsigned int number_of_devices = 0;
 #define DEVICE_NAME_MAX 40
 // el prefijo del misc_device es "ledsw_" así que el límite es 40 + 6:
 #define DEVICE_PREFIX "ledsw_"
-#define MISC_DEVICE_NAME_MAX 46
+#define TRUE_DEVICE_NAME_MAX 46
+
+#define DEVICE_NAME "modcontrol"
+#define CLASS_NAME "ledsw"
+
+static dev_t start;
+static struct cdev chardev;
+static struct class *device_class = NULL;
 
 struct custom_device_struct
 {
@@ -62,12 +71,11 @@ struct custom_device_struct
   struct gpio_desc *button_gpio;
   struct gpio_desc *led_gpio;
   char name[DEVICE_NAME_MAX];
-  char misc_name[MISC_DEVICE_NAME_MAX];
-  int major;
-  int minor;
+  char device_name[TRUE_DEVICE_NAME_MAX];
   int led;
 
-  struct miscdevice misc_dev;
+  struct device *device;
+  dev_t major_minor;
   struct list_head links;
 };
 
@@ -154,13 +162,6 @@ static int create_custom_device(char *name)
     return -EINVAL;
   }
 
-  snprintf(new_dev->misc_name, sizeof(new_dev->misc_name), "%s%s", DEVICE_PREFIX, new_dev->name);
-
-  new_dev->misc_dev.minor = MISC_DYNAMIC_MINOR;
-  new_dev->misc_dev.name = new_dev->misc_name;
-  new_dev->misc_dev.mode = 0666;
-  new_dev->misc_dev.fops = &device_fops;
-
   spin_lock_irqsave(&sp, flags);
   new_dev->cur_led_state = ((led_state >> led) & 1);
   spin_unlock_irqrestore(&sp, flags);
@@ -169,20 +170,36 @@ static int create_custom_device(char *name)
   new_dev->button_gpio = desc_button[led];
   new_dev->led_gpio = gpio_descriptors[led];
 
-  new_dev->major = MISC_MAJOR;
   new_dev->led = led;
 
-  err = misc_register(&new_dev->misc_dev);
+  new_dev->major_minor =
+      MKDEV(MAJOR(start), MINOR(start) + led);
 
-  if (err)
+  snprintf(new_dev->device_name,
+           sizeof(new_dev->device_name),
+           "%s%s", DEVICE_PREFIX, new_dev->name);
+
+  new_dev->device = device_create(
+      device_class,
+      NULL,
+      new_dev->major_minor,
+      new_dev,
+      "%s",
+      new_dev->device_name);
+
+  if (IS_ERR(new_dev->device))
   {
+    err = PTR_ERR(new_dev->device);
+
     kfree(new_dev);
-    printk(KERN_INFO "Modcontrol: Error when creating device: %i\n", err);
+
+    printk(KERN_INFO "Modcontrol: Error creating device: %i\n", err);
+
+    mutex_unlock(&mutex);
+    return err;
   }
   else
   {
-    new_dev->minor = new_dev->misc_dev.minor;
-
     list_add_tail(&new_dev->links, &head_of_devices);
 
     number_of_devices++;
@@ -357,6 +374,11 @@ static ssize_t modcontrol_read(struct file *filp, char __user *buf, size_t len, 
   if ((*off) > 0)
     return 0;
 
+  if (mutex_lock_interruptible(&mutex))
+  {
+    return -EINTR;
+  }
+
   list_for_each(cur_node, &head_of_devices)
   {
     int n = 0;
@@ -373,6 +395,8 @@ static ssize_t modcontrol_read(struct file *filp, char __user *buf, size_t len, 
       n_bytes = n_bytes + n;
     }
   }
+
+  mutex_unlock(&mutex);
 
   if (len > n_bytes)
     len = n_bytes;
@@ -430,6 +454,43 @@ static const struct file_operations device_fops = {
     .write = device_write,
     .read = device_read,
 };
+
+static int init_chardevs()
+{
+  int err;
+
+  err = alloc_chrdev_region(&start, 0, NR_GPIO_LEDS, DEVICE_NAME);
+
+  if (err)
+    return err;
+
+  device_class = class_create(CLASS_NAME);
+  if (IS_ERR(device_class))
+  {
+    err = PTR_ERR(device_class);
+    goto error_class;
+  }
+
+  cdev_init(&chardev, &device_fops);
+
+  chardev.owner = THIS_MODULE;
+
+  err = cdev_add(&chardev, start, NR_GPIO_LEDS);
+
+  if (err)
+    goto error_add;
+
+  return 0;
+
+error_add:
+  kobject_put(&chardev.kobj);
+  class_destroy(device_class);
+
+error_class:
+  unregister_chrdev_region(start, NR_GPIO_LEDS);
+
+  return err;
+}
 
 static int __init modcontrol_init(void)
 {
