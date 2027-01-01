@@ -16,6 +16,9 @@
 #include <linux/slab.h>
 #include <linux/string.h>
 #include <linux/major.h>
+#include <linux/pwm.h>
+#include <linux/workqueue.h>
+#include <linux/delay.h>
 
 // GPIOs:
 
@@ -77,6 +80,7 @@ struct custom_device_struct
   struct device *device;
   dev_t major_minor;
   struct list_head links;
+  unsigned int open_count;
 };
 
 LIST_HEAD(head_of_devices);
@@ -84,6 +88,7 @@ LIST_HEAD(head_of_devices);
 //
 
 static const struct file_operations device_fops;
+static irqreturn_t gpio_irq_handler(int irq, void *dev_id);
 
 // 0 si va todo bien, negativo si no se puede añadir
 static int create_custom_device(char *name)
@@ -171,6 +176,7 @@ static int create_custom_device(char *name)
   new_dev->led_gpio = gpio_descriptors[led];
 
   new_dev->led = led;
+  new_dev->open_count = 0;
 
   new_dev->major_minor =
       MKDEV(MAJOR(start), MINOR(start) + led);
@@ -178,6 +184,20 @@ static int create_custom_device(char *name)
   snprintf(new_dev->device_name,
            sizeof(new_dev->device_name),
            "%s%s", DEVICE_PREFIX, new_dev->name);
+
+  err = request_irq(
+      new_dev->switch_irq_n,
+      gpio_irq_handler,
+      IRQF_TRIGGER_RISING,
+      new_dev->device_name,
+      new_dev);
+
+  if (err)
+  {
+    kfree(new_dev);
+    mutex_unlock(&mutex);
+    return err;
+  }
 
   new_dev->device = device_create(
       device_class,
@@ -190,6 +210,8 @@ static int create_custom_device(char *name)
   if (IS_ERR(new_dev->device))
   {
     err = PTR_ERR(new_dev->device);
+
+    free_irq(new_dev->switch_irq_n, new_dev);
 
     kfree(new_dev);
 
@@ -213,13 +235,15 @@ static int create_custom_device(char *name)
   return err;
 }
 
-// TODO : añadir close / open
 static int delete_custom_device(char *name)
 { // 0 si se borra el dispositivo encontrado
+  struct device *device;
+  struct device_data *ddata;
   struct custom_device_struct *item = NULL;
   struct list_head *cur_node = NULL;
   struct list_head *next_node = NULL;
   int ret = -EINVAL;
+  dev_t start;
 
   if (mutex_lock_interruptible(&mutex))
   {
@@ -232,15 +256,28 @@ static int delete_custom_device(char *name)
 
     if (strcmp(item->name, name) == 0)
     {
-      misc_deregister(&item->misc_dev);
-      list_del(cur_node);
+      if (item->open_count > 0)
+      {
+        printk(KERN_INFO "Modcontrol: Cannot delete device %s , device is open\n", name);
+        ret = -EBUSY;
+        break;
+      }
+      else
+      {
+        free_irq(item->switch_irq_n, item);
 
-      led_used[item->led] = 0;
-      kfree(item);
+        device_destroy(device_class, item->major_minor);
 
-      number_of_devices--;
+        list_del(cur_node);
 
-      ret = 0;
+        led_used[item->led] = 0;
+        kfree(item);
+
+        number_of_devices--;
+
+        ret = 0;
+        break;
+      }
     }
   }
 
@@ -270,24 +307,17 @@ static irqreturn_t gpio_irq_handler(int irq, void *dev_id)
   last_interrupt = jiffies;
 #endif
 
+  struct custom_device_struct *item = dev_id;
   int encendido = 0;
-  int led_num = 0;
+  int led_num;
   unsigned long flags;
 
-  while (led_num < NR_GPIO_LEDS && irq != gpio_button_irqn[led_num])
-  {
-    led_num++;
-  }
-
-  if (led_num >= NR_GPIO_LEDS)
-  {
-    printk(KERN_INFO "modcontrol: Unknown irq number: %d", irq);
-    return IRQ_HANDLED;
-  }
+  led_num = item->led;
 
   spin_lock_irqsave(&sp, flags);
 
   led_state ^= (1 << led_num);
+  item->cur_led_state = (led_state >> led_num) & 1;
 
   if (led_state & (1 << led_num))
     encendido = 1;
@@ -416,13 +446,50 @@ static const struct proc_ops proc_entry_fops = {
     .proc_write = modcontrol_write,
 };
 
-static ssize_t device_write(struct file *filp, const char __user *buf, size_t len, loff_t *off)
+static ssize_t device_write(struct file *filp, const char __user *buf, size_t len, loff_t *off) // dos posibilidades correctas: "0\n\0" o "0\0"
 {
+  struct custom_device_struct *item = filp->private_data;
+  char kbuf[3];
+  unsigned long flags;
 
   if ((*off) > 0)
     return 0;
 
-  // cosas por implementar...
+  if (len > 2 || len == 0) // solo se permite 1 o 0, pero echo añade un \n
+    return -EINVAL;
+
+  if (copy_from_user(kbuf, buf, len))
+  {
+    return -EFAULT;
+  }
+
+  // 0\0
+
+  if ((len == 2 && kbuf[1] != '\n') || !(kbuf[0] == '0' || kbuf[0] == '1'))
+  {
+    return -EINVAL; // no se cumplen las condiciones
+  }
+
+  if (kbuf[0] == '1')
+  {
+    spin_lock_irqsave(&sp, flags);
+
+    item->cur_led_state = 1;
+    led_state |= (1 << (item->led));
+    set_pi_leds(led_state);
+
+    spin_unlock_irqrestore(&sp, flags);
+  }
+  else
+  {
+    spin_lock_irqsave(&sp, flags);
+
+    item->cur_led_state = 0;
+    led_state &= (~(1 << (item->led)));
+    set_pi_leds(led_state);
+
+    spin_unlock_irqrestore(&sp, flags);
+  }
 
   (*off) += len;
 
@@ -431,28 +498,100 @@ static ssize_t device_write(struct file *filp, const char __user *buf, size_t le
 
 static ssize_t device_read(struct file *filp, char __user *buf, size_t len, loff_t *off)
 {
+  int n_bytes = 2;
+  unsigned long flags;
+  struct custom_device_struct *item = filp->private_data;
+  char kbuf[2];
 
-  int n_bytes = 0; // bytes "escritos"
+  if (*off > 0)
+    return 0;
 
-  // cosas por implementar
+  if (item == NULL)
+    return -ENODEV;
 
-  if (len > n_bytes)
-    len = n_bytes;
+  if (len == 0)
+    return 0;
 
-  if (copy_to_user(buf, kbuf, len))
-  {
+  if (len < n_bytes)
+    return -EINVAL;
+
+  spin_lock_irqsave(&sp, flags);
+
+  if (item->cur_led_state == 0)
+    kbuf[0] = '0';
+  else
+    kbuf[0] = '1';
+
+  spin_unlock_irqrestore(&sp, flags);
+
+  kbuf[1] = '\n';
+
+  if (copy_to_user(buf, kbuf, n_bytes))
     return -EFAULT;
+
+  (*off) += n_bytes;
+
+  return n_bytes;
+}
+
+static int device_open(struct inode *inode, struct file *filp)
+{
+  struct device *device;
+  struct custom_device_struct *item;
+
+  if (mutex_lock_interruptible(&mutex))
+    return -EINTR;
+
+  device = class_find_device_by_devt(device_class, inode->i_rdev);
+
+  if (device == NULL)
+  {
+    mutex_unlock(&mutex);
+    return -ENODEV;
   }
 
-  (*off) += len; /* Update the file pointer */
+  item = dev_get_drvdata(device);
 
-  return len;
+  if (item == NULL)
+  {
+    put_device(device);
+    mutex_unlock(&mutex);
+    return -ENODEV;
+  }
+
+  item->open_count++;
+
+  filp->private_data = item; // a partir de ahora, el device está en private_data del filp
+
+  put_device(device);
+
+  mutex_unlock(&mutex);
+
+  return 0;
+}
+
+static int device_release(struct inode *inode, struct file *filp)
+{
+  struct custom_device_struct *item = filp->private_data; // ya ha sido abierto -> device en privados
+
+  if (item == NULL)
+    return -ENODEV;
+
+  mutex_lock(&mutex);
+
+  item->open_count--;
+
+  mutex_unlock(&mutex);
+
+  return 0;
 }
 
 static const struct file_operations device_fops = {
     .owner = THIS_MODULE,
     .write = device_write,
     .read = device_read,
+    .open = device_open,
+    .release = device_release,
 };
 
 static int init_chardevs()
@@ -494,130 +633,155 @@ error_class:
 
 static int __init modcontrol_init(void)
 {
-  int i, j;
   int err = 0;
   char gpio_str[10];
-  unsigned int gpio_out_ok = 0;
+  unsigned int leds_reservados = 0;
+  unsigned int buttons_reservados = 0;
 
-  proc_entry = proc_create("modcontrol", 0666, NULL, &proc_entry_fops);
-  if (proc_entry == NULL)
-  {
-    printk(KERN_INFO "Modlist: Can't create /proc entry\n");
-    return -ENOMEM;
-  }
-  else
-    printk(KERN_INFO "Modcontrol: Module loaded\n");
+  struct custom_device_struct *item;
+  struct custom_device_struct *next;
 
-  for (i = 0; i < NR_GPIO_LEDS; i++)
+  // LEDS
+
+  for (int i = 0; i < NR_GPIO_LEDS; i++)
   {
-    /* Build string ID */
-    sprintf(gpio_str, "led_%d", i);
-    // Requesting the GPIO
+    snprintf(gpio_str, sizeof(gpio_str), "led_%d", i);
+
     if ((err = gpio_request(led_gpio[i], gpio_str)))
     {
-      pr_err("Failed GPIO[%d] %d request\n", i, led_gpio[i]);
       goto err_handle;
     }
 
-    /* Transforming into descriptor **/
+    leds_reservados++;
+
     if (!(gpio_descriptors[i] = gpio_to_desc(led_gpio[i])))
     {
-      pr_err("GPIO[%d] %d is not valid\n", i, led_gpio[i]);
       err = -EINVAL;
       goto err_handle;
     }
+    err = gpiod_direction_output(gpio_descriptors[i], 0);
 
-    gpiod_direction_output(gpio_descriptors[i], 0);
+    if (err)
+      goto err_handle;
   }
+
+  // BUTTONS
 
   for (int i = 0; i < NR_GPIO_LEDS; i++)
   {
     if ((err = gpio_request(button_gpio[i], "button")))
     {
-      pr_err("ERROR: GPIO %d request\n", button_gpio[i]);
       goto err_handle;
     }
-    /* Configure Button */
+
+    buttons_reserved++;
+
     if (!(desc_button[i] = gpio_to_desc(button_gpio[i])))
     {
-      pr_err("GPIO %d is not valid\n", button_gpio[i]);
       err = -EINVAL;
       goto err_handle;
     }
+    err = gpiod_direction_input(desc_button[i]);
 
-    gpiod_direction_input(desc_button[i]);
-
-    gpio_out_ok += 1;
+    if (err)
+      goto err_handle;
   }
-
-  /*
-  ** The lines below are commented because gpiod_set_debounce is not supported
-  ** in the Raspberry pi. Debounce is handled manually in this driver.
-  */
-#ifndef MANUAL_DEBOUNCE
-  // Debounce the button with a delay of 200ms
-  if (gpiod_set_debounce(desc_button, 200) < 0)
-  {
-    pr_err("ERROR: gpio_set_debounce - %d\n", GPIO_BUTTON);
-    goto err_handle;
-  }
-#endif
 
   // Get the IRQ number for our GPIOs
 
   for (int i = 0; i < NR_GPIO_LEDS; i++)
   {
     gpio_button_irqn[i] = gpiod_to_irq(desc_button[i]);
-    pr_info("IRQ Number = %d\n", gpio_button_irqn[i]);
 
-    if (request_irq(gpio_button_irqn[i], // IRQ number
-                    gpio_irq_handler,    // IRQ handler
-                    IRQF_TRIGGER_RISING, // Handler will be called in raising edge
-                    "button_leds",       // used to identify the device name using this IRQ
-                    NULL))
-    { // device id for shared IRQ
-      pr_err("modcontrol: cannot register IRQ ");
+    if (gpio_button_irqn[i] < 0)
+    {
+      err = gpio_button_irqn[i];
       goto err_handle;
     }
   }
 
-  set_pi_leds(ALL_LEDS_OFF);
+  // INIT CHARDEV(s)
 
-  if (mutex_lock_interruptible(&mutex))
+  err = init_chardevs();
+
+  if (err)
   {
-    return -EINTR;
+    goto err_handle;
   }
 
-  for (int k = 0; k < NR_GPIO_LEDS; k++)
+  // DEF ENTRY
+
+  err = create_custom_device("def");
+
+  if (err)
   {
-    led_used[k] = 0;
+    goto err_chardev;
+  }
+
+  // MODCONTROL ENTRY
+
+  proc_entry = proc_create("modcontrol", 0666, NULL,
+                           &proc_entry_fops);
+
+  if (proc_entry == NULL)
+  {
+    err = -ENOMEM;
+    goto err_default_device;
+  }
+
+  mutex_lock(&mutex);
+  devices_ready = true;
+  mutex_unlock(&mutex);
+
+  return 0;
+
+  // ERROR HANDLE
+
+err_default_device:
+
+  mutex_lock(&mutex);
+
+  list_for_each_entry_safe(item, next, &head_of_devices, links)
+  {
+    free_irq(item->switch_irq_n, item);
+
+    device_destroy(device_class, item->major_minor);
+
+    gpiod_set_value(item->led_gpio, 0);
+
+    list_del(&item->links);
+
+    led_used[item->led] = 0;
+
+    kfree(item);
+
+    number_of_devices--;
   }
 
   mutex_unlock(&mutex);
 
-  return 0;
-err_handle:
-  for (j = 0; j < i; j++)
-    gpiod_put(gpio_descriptors[j]);
+err_chardev:
 
-  if (gpio_out_ok)
-    for (int i = 0; i < gpio_out_ok; i++)
-      gpiod_put(desc_button[i]);
+  cdev_del(&chardev);
+
+  class_destroy(device_class);
+
+  unregister_chrdev_region(start, NR_GPIO_LEDS);
+
+err_handle:
+
+  for (int j = 0; j < buttons_reserved; j++)
+    gpio_free(button_gpio[j]);
+
+  for (int j = 0; j < leds_reserved; j++)
+    gpio_free(led_gpio[j]);
 
   return err;
 }
 
 static void __exit modcontrol_exit(void)
-{ // TO DO
-  int i = 0;
-
-  free_irq(gpio_button_irqn, NULL);
-  set_pi_leds(ALL_LEDS_OFF);
-
-  for (i = 0; i < NR_GPIO_LEDS; i++)
-    gpiod_put(gpio_descriptors[i]);
-
-  gpiod_put(desc_button);
+{
+  // TO DO
 }
 
 module_init(modcontrol_init);
