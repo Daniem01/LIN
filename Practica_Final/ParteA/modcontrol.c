@@ -39,6 +39,8 @@ static int gpio_button_irqn[NR_GPIO_LEDS] = {-1, -1, -1};
 static int led_state = ALL_LEDS_OFF;
 static int led_used[NR_GPIO_LEDS];
 
+static bool devices_ready = false;
+
 // locks:
 
 DEFINE_SPINLOCK(sp);
@@ -47,6 +49,9 @@ DEFINE_MUTEX(mutex);
 // music:
 
 #define PWM_DEVICE_NAME "pwmchip0"
+
+struct pwm_device *pwm_device = NULL;
+struct pwm_state pwm_state;
 
 // procs:
 
@@ -286,7 +291,6 @@ static int delete_custom_device(char *name)
   return ret;
 }
 
-/* Set led state to that specified by mask */
 static inline int set_pi_leds(unsigned int mask)
 {
   int i;
@@ -295,8 +299,10 @@ static inline int set_pi_leds(unsigned int mask)
   return 0;
 }
 
-/* Interrupt handler for button **/
-static irqreturn_t gpio_irq_handler(int irq, void *dev_id)
+void play_music()
+
+    /* Interrupt handler for button **/
+    static irqreturn_t gpio_irq_handler(int irq, void *dev_id)
 {
 #ifdef MANUAL_DEBOUNCE
   static unsigned long last_interrupt = 0;
@@ -542,6 +548,11 @@ static int device_open(struct inode *inode, struct file *filp)
   if (mutex_lock_interruptible(&mutex))
     return -EINTR;
 
+  if (!devices_ready)
+  {
+    mutex_unlock(&mutex);
+    return -ENODEV;
+  }
   device = class_find_device_by_devt(device_class, inode->i_rdev);
 
   if (device == NULL)
@@ -636,7 +647,7 @@ static int __init modcontrol_init(void)
   int err = 0;
   char gpio_str[10];
   unsigned int leds_reservados = 0;
-  unsigned int buttons_reservados = 0;
+  unsigned int botones_reservados = 0;
 
   struct custom_device_struct *item;
   struct custom_device_struct *next;
@@ -674,7 +685,7 @@ static int __init modcontrol_init(void)
       goto err_handle;
     }
 
-    buttons_reserved++;
+    botones_reservados++;
 
     if (!(desc_button[i] = gpio_to_desc(button_gpio[i])))
     {
